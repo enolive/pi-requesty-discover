@@ -4,7 +4,6 @@ import { type GetApiKey, getRequestyConfig } from './models-json'
 import { type ApiKeyInfo, fetchApiUsage } from './requesty-api'
 import { RequestyStatusLoader } from './ui/requesty-status-loader'
 import {
-  type DiscoveryEvaluation,
   type DiscoveryUi,
   type RefreshModelsRegistry,
   evaluateDiscovery,
@@ -13,7 +12,7 @@ import {
   getArgumentCompletions,
 } from './discovery'
 import { type DiscoverySettings, readDiscoverySettings } from './settings'
-import { runCatching, runCatchingAsync, type Try } from './utils'
+import { runCatching, runCatchingAsync } from './utils'
 
 const COMMAND_NAME = 'requesty-discover'
 export const USAGE_STATUS_KEY = 'requesty-usage'
@@ -60,61 +59,28 @@ export async function runDiscoveryWorkflow(
   settings: DiscoverySettings,
   env: Env,
   args: string,
-) {
-  const ui = ctx.mode === 'tui' ? createTuiUi(ctx) : createConsoleUi()
-  if (ctx.mode !== 'tui') {
-    return runSilentDiscoveryWorkflow(ctx, settings, env, args, ui)
-  } else {
-    return runInteractiveDiscoverWorkflow(ctx, settings, env, args, ui)
-  }
-}
-
-async function runSilentDiscoveryWorkflow(
-  ctx: ExtensionCommandContext,
-  settings: DiscoverySettings,
-  env: Env,
-  args: string,
-  ui: DiscoveryUi,
 ): Promise<void> {
-  const evaluationResult = await runCatchingAsync(() =>
-    evaluateDiscovery(args, settings, env, ui, createGetApiKey(ctx)),
+  const ui = ctx.mode === 'tui' ? createTuiUi(ctx) : ctx.hasUI ? createRpcUi(ctx) : createConsoleUi()
+  const evaluationResult = await runWithStatusUi(ctx, ui, 'Discovering models...', statusUi =>
+    runCatchingAsync(() => evaluateDiscovery(args, settings, env, statusUi, createGetApiKey(ctx))),
   )
   if (!evaluationResult.ok) {
     ui.notify(formatDiscoveryFailure(evaluationResult.error), 'error')
     return
   }
 
-  await finalizeDiscovery(evaluationResult.value, settings, env, ui)
-}
-
-async function runInteractiveDiscoverWorkflow(
-  ctx: ExtensionCommandContext,
-  settings: DiscoverySettings,
-  env: Env,
-  args: string,
-  ui: DiscoveryUi,
-) {
-  const evaluationResult: Try<DiscoveryEvaluation> = await runWithStatusUi(
-    ctx,
-    'Discovering models...',
-    async statusUi =>
-      await runCatchingAsync(() => evaluateDiscovery(args, settings, env, statusUi, createGetApiKey(ctx))),
-  )
-
-  if (!evaluationResult.ok) {
-    ui.notify(formatDiscoveryFailure(evaluationResult.error), 'error')
-    return
-  }
-
-  await finalizeDiscovery(evaluationResult.value, settings, env, ui, createRefreshRegistry(ctx))
+  const refresh = ctx.hasUI ? createRefreshRegistry(ctx) : undefined
+  await finalizeDiscovery(evaluationResult.value, settings, env, ui, refresh)
   await updateUsageStatus(ctx, settings, env)
 }
 
 async function runWithStatusUi<T>(
   ctx: ExtensionCommandContext,
+  fallbackUi: DiscoveryUi,
   initialMessage: string,
   fn: (statusUi: DiscoveryUi) => Promise<T>,
 ): Promise<T> {
+  if (ctx.mode !== 'tui') return fn(fallbackUi)
   return ctx.ui.custom<T>((tui, theme, _kb, done) => {
     const loader = new RequestyStatusLoader(tui, theme, initialMessage)
     void Promise.resolve()
@@ -179,6 +145,15 @@ export function createTuiUi(ctx: ExtensionContext, loader?: RequestyStatusLoader
     notify: (message, level) => ctx.ui.notify(`${COMMAND_NAME}: ${message}`, level),
     confirm: (title, message) => ctx.ui.confirm(title, message),
     setStatus: message => loader?.setMessage(message),
+  }
+}
+
+/** RPC adapter: appends a newline on notify/status since RPC/ACP clients concatenate chunks. */
+export function createRpcUi(ctx: ExtensionContext): DiscoveryUi {
+  return {
+    notify: (message, level) => ctx.ui.notify(`${COMMAND_NAME}: ${message}\n`, level),
+    confirm: (title, message) => ctx.ui.confirm(title, message),
+    setStatus: message => ctx.ui.notify(`${COMMAND_NAME}: ${message}\n`, 'info'),
   }
 }
 

@@ -41,6 +41,10 @@ const provider = {
   apiKey: 'test-key',
 }
 
+beforeEach(() => {
+  resetUsageStatusCache()
+})
+
 describe('extension registration', () => {
   it('registers requesty sync command', async () => {
     const { command } = await loadExtension()
@@ -207,6 +211,108 @@ describe('runDiscoveryWorkflow (tui mode)', () => {
   })
 })
 
+describe('runDiscoveryWorkflow (rpc mode)', () => {
+  it('passes args, settings, env and a no-loader ctx.ui-backed ui to evaluateDiscovery', async () => {
+    const env = createTestEnv()
+    const settings = createTestSettings()
+    const evaluation = createEvaluation()
+    vi.mocked(DiscoveryModule.evaluateDiscovery).mockResolvedValue(evaluation)
+    vi.mocked(DiscoveryModule.finalizeDiscovery).mockResolvedValue(undefined)
+    const { runDiscoveryWorkflow } = await loadExtension()
+    const { ctx, capturedStatuses, capturedNotifications } = createFakeCommandContext({
+      mode: 'rpc',
+      hasUI: true,
+      knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
+    })
+    const consoleSpy = vi.spyOn(console, 'log')
+
+    await runDiscoveryWorkflow(ctx, settings, env, '--dry-run')
+
+    const [args, evaluateSettings, evaluateEnv, evaluateUi, getApiKey] = vi.mocked(DiscoveryModule.evaluateDiscovery)
+      .mock.calls[0]
+    expect(args).toBe('--dry-run')
+    expect(evaluateSettings).toBe(settings)
+    expect(evaluateEnv).toBe(env)
+    evaluateUi.setStatus('checking...')
+    evaluateUi.notify('hello', 'info')
+    expect(capturedStatuses).toEqual([])
+    expect(capturedNotifications).toEqual([
+      { message: `${COMMAND_NAME}: checking...\n`, type: 'info' },
+      { message: `${COMMAND_NAME}: hello\n`, type: 'info' },
+    ])
+    expect(consoleSpy).not.toHaveBeenCalled()
+    await expect(getApiKey(REQUESTY_PROVIDER_ID)).resolves.toBe('my-api-key')
+  })
+
+  it('passes the evaluation, settings, env and a refresh registry to finalizeDiscovery using ctx.ui', async () => {
+    const env = createTestEnv()
+    const settings = createTestSettings()
+    const evaluation = createEvaluation()
+    vi.mocked(DiscoveryModule.evaluateDiscovery).mockResolvedValue(evaluation)
+    vi.mocked(DiscoveryModule.finalizeDiscovery).mockResolvedValue(undefined)
+    const { runDiscoveryWorkflow } = await loadExtension()
+    const { ctx, capturedModelRefreshes, capturedNotifications, capturedConfirmations } = createFakeCommandContext({
+      mode: 'rpc',
+      hasUI: true,
+      confirmResult: false,
+      knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
+    })
+    const consoleSpy = vi.spyOn(console, 'log')
+
+    await runDiscoveryWorkflow(ctx, settings, env, '')
+
+    const [finalizeEvaluation, finalizeSettings, finalizeEnv, finalizeUi, refresh] = vi.mocked(
+      DiscoveryModule.finalizeDiscovery,
+    ).mock.calls[0]
+    expect(finalizeEvaluation).toBe(evaluation)
+    expect(finalizeSettings).toBe(settings)
+    expect(finalizeEnv).toBe(env)
+    await expect(finalizeUi.confirm('title', 'message')).resolves.toBe(false)
+    finalizeUi.notify('hello from finalize', 'warning')
+    await refresh!()
+    expect(capturedConfirmations).toEqual([{ title: 'title', message: 'message' }])
+    expect(capturedNotifications).toEqual([{ message: `${COMMAND_NAME}: hello from finalize\n`, type: 'warning' }])
+    expect(capturedModelRefreshes).toEqual([{ allowNetwork: false }])
+    expect(consoleSpy).not.toHaveBeenCalled()
+  })
+
+  it('updates the usage status after discovery', async () => {
+    const env = createTestEnv()
+    const settings = createTestSettings()
+    const evaluation = createEvaluation()
+    vi.mocked(DiscoveryModule.evaluateDiscovery).mockResolvedValue(evaluation)
+    vi.mocked(DiscoveryModule.finalizeDiscovery).mockResolvedValue(undefined)
+    const { runDiscoveryWorkflow } = await loadExtension()
+    const { ctx, capturedStatusLines } = createFakeCommandContext({
+      mode: 'rpc',
+      hasUI: true,
+      knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
+    })
+    const apiKeyInfo: ApiKeyInfo = { name: 'Playground', monthlySpend: 63.55, monthlyLimit: 150 }
+    const { fetchApiUsage } = mockUsageDependencies([Promise.resolve(apiKeyInfo)])
+
+    await runDiscoveryWorkflow(ctx, settings, env, '')
+
+    expect(fetchApiUsage).toHaveBeenCalled()
+    expect(capturedStatusLines).toEqual(expect.arrayContaining([expect.objectContaining({ key: USAGE_STATUS_KEY })]))
+  })
+
+  it('notifies "Discovery failed" via ctx.ui and does not finalize when evaluation rejects', async () => {
+    const env = createTestEnv()
+    const settings = createTestSettings()
+    vi.mocked(DiscoveryModule.evaluateDiscovery).mockRejectedValue(new Error('rpc boom'))
+    const { runDiscoveryWorkflow } = await loadExtension()
+    const { ctx, capturedNotifications } = createFakeCommandContext({ mode: 'rpc', hasUI: true })
+    const consoleSpy = vi.spyOn(console, 'log')
+
+    await runDiscoveryWorkflow(ctx, settings, env, '')
+
+    expect(DiscoveryModule.finalizeDiscovery).not.toHaveBeenCalled()
+    expect(capturedNotifications).toEqual([{ message: `${COMMAND_NAME}: Discovery failed: rpc boom\n`, type: 'error' }])
+    expect(consoleSpy).not.toHaveBeenCalled()
+  })
+})
+
 describe('runDiscoveryWorkflow (print mode)', () => {
   it('passes args, settings, env and a console ui to evaluateDiscovery', async () => {
     const env = createTestEnv()
@@ -217,6 +323,7 @@ describe('runDiscoveryWorkflow (print mode)', () => {
     const { runDiscoveryWorkflow } = await loadExtension()
     const { ctx, capturedStatuses } = createFakeCommandContext({
       mode: 'print',
+      hasUI: false,
       knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
     })
     const consoleSpy = vi.spyOn(console, 'log')
@@ -244,6 +351,7 @@ describe('runDiscoveryWorkflow (print mode)', () => {
     const { runDiscoveryWorkflow } = await loadExtension()
     const { ctx, capturedModelRefreshes, capturedNotifications, capturedConfirmations } = createFakeCommandContext({
       mode: 'print',
+      hasUI: false,
       knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
     })
     const consoleSpy = vi.spyOn(console, 'log')
@@ -281,7 +389,7 @@ describe('runDiscoveryWorkflow (print mode)', () => {
       ui.notify(`confirmed: ${confirmed}`, 'info')
     })
     const { runDiscoveryWorkflow } = await loadExtension()
-    const { ctx } = createFakeCommandContext({ mode: 'print' })
+    const { ctx } = createFakeCommandContext({ mode: 'print', hasUI: false })
     const consoleSpy = vi.spyOn(console, 'log')
 
     await runDiscoveryWorkflow(ctx, settings, env, '')
@@ -299,6 +407,7 @@ describe('runDiscoveryWorkflow (print mode)', () => {
     const { runDiscoveryWorkflow } = await loadExtension()
     const { ctx, capturedStatusLines } = createFakeCommandContext({
       mode: 'print',
+      hasUI: false,
       confirmResult: true,
       knownApiKeys: { [REQUESTY_PROVIDER_ID]: 'my-api-key' },
     })
@@ -316,7 +425,7 @@ describe('runDiscoveryWorkflow (print mode)', () => {
     const settings = createTestSettings()
     vi.mocked(DiscoveryModule.evaluateDiscovery).mockRejectedValue(new Error('bad day'))
     const { runDiscoveryWorkflow } = await loadExtension()
-    const { ctx } = createFakeCommandContext({ mode: 'print' })
+    const { ctx } = createFakeCommandContext({ mode: 'print', hasUI: false })
     const consoleSpy = vi.spyOn(console, 'log')
 
     await runDiscoveryWorkflow(ctx, settings, env, '')
@@ -466,10 +575,6 @@ describe('formatUsageStatus', () => {
 
 describe('usage status', () => {
   const events = ['session_start', 'turn_end', 'model_select']
-
-  beforeEach(() => {
-    resetUsageStatusCache()
-  })
 
   describe('sets the usage status line', () => {
     it.each(events)('on %s', async eventName => {
