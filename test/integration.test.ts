@@ -91,8 +91,9 @@ describe('requesty-models-discover integration', () => {
     // 1: read models
     // 2: health check basic model
     // 3+4: health check model with reasoning
-    // 5: usage status via management api
-    expect(usedAuthKeys).toHaveLength(5)
+    // 5+6: usage status before and after the evaluation to report its costs
+    // 7: usage status via management api for the status line
+    expect(usedAuthKeys).toHaveLength(7)
     const uniqueAuthKeys = [...new Set(usedAuthKeys)]
     expect(uniqueAuthKeys).toEqual(['Bearer integration-test-api-key'])
     const modelsJson = await readJson(tempDirectory.modelsJsonPath)

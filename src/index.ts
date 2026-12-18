@@ -12,13 +12,16 @@ import {
   getArgumentCompletions,
 } from './discovery'
 import { type DiscoverySettings, readDiscoverySettings } from './settings'
-import { runCatching, runCatchingAsync } from './utils'
+import { formatCostUsd, runCatching, runCatchingAsync } from './utils'
 
 const COMMAND_NAME = 'requesty-discover'
 export const USAGE_STATUS_KEY = 'requesty-usage'
 
 // token suppresses stale writes when turns overlap
 let latestToken: object = {}
+
+// monthly_spend snapshot when this session started; the session cost is the delta against it
+let sessionBaseline: number | undefined
 
 // noinspection JSUnusedGlobalSymbols
 export default function (pi: ExtensionAPI) {
@@ -45,7 +48,8 @@ export default function (pi: ExtensionAPI) {
     void updateUsageStatus(ctx, settings.value, env.value)
   })
 
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', (event: { reason: string }, ctx) => {
+    if (event.reason !== 'startup' && event.reason !== 'reload') sessionBaseline = undefined
     void updateUsageStatus(ctx, settings.value, env.value)
   })
 
@@ -103,20 +107,29 @@ async function updateUsageStatus(ctx: ExtensionContext, settings: DiscoverySetti
     }
     const info = await fetchUsageStatus(createGetApiKey(ctx), settings, env)
     if (latestToken !== token) return
-    ctx.ui.setStatus(USAGE_STATUS_KEY, formatUsageStatus(info))
+    ctx.ui.setStatus(USAGE_STATUS_KEY, formatUsageStatus(info, sessionCost(info)))
   } catch {
     // best-effort footer update: swallow fetch errors and stale-ctx throws (e.g. after /reload)
   }
 }
 
-export function formatUsageStatus(info: ApiKeyInfo): string {
-  const spend = `$${info.monthlySpend.toFixed(2)}`
-  if (info.monthlyLimit <= 0) {
-    return `${info.name}: ${spend} (unlimited)`
+function sessionCost(info: ApiKeyInfo): number {
+  if (sessionBaseline === undefined) {
+    sessionBaseline = info.monthlySpend
+    return 0
   }
-  const limit = `$${info.monthlyLimit.toFixed(2)}`
+  return info.monthlySpend - sessionBaseline
+}
+
+export function formatUsageStatus(info: ApiKeyInfo, sessionCost: number): string {
+  const spend = `$${formatCostUsd(info.monthlySpend)}`
+  const session = ` | Session: $${formatCostUsd(sessionCost)}`
+  if (info.monthlyLimit <= 0) {
+    return `${info.name}: ${spend} (unlimited)${session}`
+  }
+  const limit = `$${formatCostUsd(info.monthlyLimit)}`
   const percent = Math.floor((info.monthlySpend / info.monthlyLimit) * 100)
-  return `${info.name}: ${spend}/${limit} (${percent}%)`
+  return `${info.name}: ${spend}/${limit} (${percent}%)${session}`
 }
 
 let lastFetched: { value: ApiKeyInfo; time: Date } | undefined
@@ -133,10 +146,21 @@ async function fetchUsageStatus(getApiKey: GetApiKey, settings: DiscoverySetting
 }
 
 /**
- * For testing purposes, reset the cache after each run
+ * For testing purposes, reset the caches after each run
  */
 export function resetUsageStatusCache(): void {
+  resetUsageStatusDedup()
+  resetSessionBaseline()
+}
+
+/** Test-only: busts the 2s fetch dedup without touching the session baseline. */
+export function resetUsageStatusDedup(): void {
   lastFetched = undefined
+}
+
+/** Test-only: clears the session cost baseline so the next fetch starts a fresh session. */
+export function resetSessionBaseline(): void {
+  sessionBaseline = undefined
 }
 
 /** TUI adapter: routes the workflow's UI needs to Pi's ctx.ui. */
