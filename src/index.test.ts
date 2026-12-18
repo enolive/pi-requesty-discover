@@ -537,39 +537,39 @@ describe('console ui adapter', () => {
 })
 
 describe('formatUsageStatus', () => {
-  it('formats spend and limit with percentage', async () => {
+  it('formats spend, limit, percentage and session cost', async () => {
     const { formatUsageStatus } = await loadExtension()
     const info: ApiKeyInfo = { name: 'Playground', monthlySpend: 63.545944565, monthlyLimit: 150 }
 
-    expect(formatUsageStatus(info)).toBe('Playground: $63.55/$150.00 (42%)')
+    expect(formatUsageStatus(info, 0.0042)).toBe('Playground: $63.55/$150.00 (42%) | Session: $0.0042')
   })
 
   it('formats unlimited when limit is 0', async () => {
     const { formatUsageStatus } = await loadExtension()
     const info: ApiKeyInfo = { name: 'Unlimited', monthlySpend: 12.34, monthlyLimit: 0 }
 
-    expect(formatUsageStatus(info)).toBe('Unlimited: $12.34 (unlimited)')
+    expect(formatUsageStatus(info, 1.234)).toBe('Unlimited: $12.34 (unlimited) | Session: $1.23')
   })
 
   it('rounds spend to two decimals', async () => {
     const { formatUsageStatus } = await loadExtension()
     const info: ApiKeyInfo = { name: 'Playground', monthlySpend: 1.006, monthlyLimit: 100 }
 
-    expect(formatUsageStatus(info)).toBe('Playground: $1.01/$100.00 (1%)')
+    expect(formatUsageStatus(info, 2)).toBe('Playground: $1.01/$100.00 (1%) | Session: $2.00')
   })
 
   it('preserves names with spaces and special characters', async () => {
     const { formatUsageStatus } = await loadExtension()
     const info: ApiKeyInfo = { name: 'My Team "Key"!', monthlySpend: 50, monthlyLimit: 200 }
 
-    expect(formatUsageStatus(info)).toBe('My Team "Key"!: $50.00/$200.00 (25%)')
+    expect(formatUsageStatus(info, 0.5)).toBe('My Team "Key"!: $50.00/$200.00 (25%) | Session: $0.50')
   })
 
   it('shows 0% when nothing is spent', async () => {
     const { formatUsageStatus } = await loadExtension()
     const info: ApiKeyInfo = { name: 'Playground', monthlySpend: 0, monthlyLimit: 150 }
 
-    expect(formatUsageStatus(info)).toBe('Playground: $0.00/$150.00 (0%)')
+    expect(formatUsageStatus(info, 0)).toBe('Playground: $0.00/$150.00 (0%) | Session: $0.00')
   })
 })
 
@@ -586,11 +586,13 @@ describe('usage status', () => {
       await fireEvent(eventHandlers, eventName, ctx)
       await waitForStatusLines(1)
 
-      expect(capturedStatusLines).toEqual([{ key: USAGE_STATUS_KEY, text: containing('Playground:') }])
+      expect(capturedStatusLines).toEqual(
+        expect.arrayContaining([expect.objectContaining({ key: USAGE_STATUS_KEY, text: containing('Playground:') })]),
+      )
     })
   })
 
-  describe('clears status when a non-Requesty provider is selected', () => {
+  describe('clears the status when a non-Requesty provider is selected', () => {
     it.each(events)('on %s', async eventName => {
       const { fetchApiUsage } = mockUsageDependencies()
       const { eventHandlers, USAGE_STATUS_KEY } = await loadExtension()
@@ -689,6 +691,100 @@ describe('usage status', () => {
     })
   })
 })
+
+describe('session cost in the usage status', () => {
+  it('establishes the baseline on the first fetch and renders zero session cost', async () => {
+    mockUsageDependencies([Promise.resolve(createApiKeyInfo({ monthlySpend: 10 }))])
+    const { eventHandlers, USAGE_STATUS_KEY } = await loadExtension()
+    const { ctx, capturedStatusLines, waitForStatusLines } = createFakeCommandContext()
+
+    await fireEvent(eventHandlers, 'session_start', ctx)
+    await waitForStatusLines(1)
+
+    expect(capturedStatusLines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: USAGE_STATUS_KEY, text: 'Playground: $10.00/$150.00 (6%) | Session: $0.00' }),
+      ]),
+    )
+  })
+
+  it('renders the spend delta since the baseline', async () => {
+    const timers = vi.useFakeTimers()
+    mockUsageDependencies([
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10 })),
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10.0123 })),
+    ])
+    const { eventHandlers, USAGE_STATUS_KEY } = await loadExtension()
+    const { ctx, capturedStatusLines, waitForStatusLines } = createFakeCommandContext()
+
+    await fireEvent(eventHandlers, 'session_start', ctx)
+    await waitForStatusLines(1)
+    timers.advanceTimersByTime(2000)
+    await fireEvent(eventHandlers, 'turn_end', ctx)
+    await waitForStatusLines(2)
+
+    expect(capturedStatusLines.at(-1)).toEqual({
+      key: USAGE_STATUS_KEY,
+      text: 'Playground: $10.01/$150.00 (6%) | Session: $0.01',
+    })
+  })
+
+  it('re-baselines when a new session starts (reason other than startup/reload)', async () => {
+    const timers = vi.useFakeTimers()
+    mockUsageDependencies([
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10 })),
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10.0123 })),
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 12 })),
+    ])
+    const { eventHandlers, USAGE_STATUS_KEY } = await loadExtension()
+    const { ctx, capturedStatusLines, waitForStatusLines } = createFakeCommandContext()
+
+    await fireEvent(eventHandlers, 'session_start', ctx, { reason: 'startup' })
+    await waitForStatusLines(1)
+    timers.advanceTimersByTime(2000)
+    await fireEvent(eventHandlers, 'turn_end', ctx)
+    await waitForStatusLines(2)
+    timers.advanceTimersByTime(2000)
+    await fireEvent(eventHandlers, 'session_start', ctx, { reason: 'new' })
+    await waitForStatusLines(3)
+
+    // 'new' reset the baseline to the current spend: delta is zero again
+    expect(capturedStatusLines.at(-1)).toEqual({
+      key: USAGE_STATUS_KEY,
+      text: 'Playground: $12.00/$150.00 (8%) | Session: $0.00',
+    })
+  })
+
+  it('keeps the accumulated delta across a reload', async () => {
+    const timers = vi.useFakeTimers()
+    mockUsageDependencies([
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10 })),
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10.0042 })),
+      Promise.resolve(createApiKeyInfo({ monthlySpend: 10.0084 })),
+    ])
+    const { eventHandlers, USAGE_STATUS_KEY } = await loadExtension()
+    const { ctx, capturedStatusLines, waitForStatusLines } = createFakeCommandContext()
+
+    await fireEvent(eventHandlers, 'session_start', ctx, { reason: 'startup' })
+    await waitForStatusLines(1)
+    timers.advanceTimersByTime(2000)
+    await fireEvent(eventHandlers, 'turn_end', ctx)
+    await waitForStatusLines(2)
+    timers.advanceTimersByTime(2000)
+    await fireEvent(eventHandlers, 'session_start', ctx, { reason: 'reload' })
+    await waitForStatusLines(3)
+
+    // 'reload' kept the baseline: the delta accumulates instead of resetting
+    expect(capturedStatusLines.at(-1)).toEqual({
+      key: USAGE_STATUS_KEY,
+      text: 'Playground: $10.01/$150.00 (6%) | Session: $0.0084',
+    })
+  })
+})
+
+function createApiKeyInfo(overrides: Partial<ApiKeyInfo>): ApiKeyInfo {
+  return { monthlySpend: 0, monthlyLimit: 150, name: 'Playground', ...overrides }
+}
 
 function createDeferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
   let resolve!: (value: T) => void

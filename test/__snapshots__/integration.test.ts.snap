@@ -55,7 +55,7 @@ exports[`requesty-models-discover integration > syncs a passing Requesty model i
 [
   {
     "key": "requesty-usage",
-    "text": "Playground: $63.55/$150.00 (42%)",
+    "text": "Playground: $63.55/$150.00 (42%) | Session: $0.00",
   },
 ]
 `;

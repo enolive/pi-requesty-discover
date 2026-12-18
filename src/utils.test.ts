@@ -1,5 +1,25 @@
 import { describe, expect, it } from 'vitest'
-import { formatErrorMessage, runCatching, runCatchingAsync } from './utils'
+import { formatCostUsd, formatErrorMessage, runCatching, runCatchingAsync } from './utils'
+
+describe('formatCostUsd', () => {
+  it('formats typical costs with two decimals', () => {
+    expect(formatCostUsd(1.234)).toBe('1.23')
+    expect(formatCostUsd(0.02)).toBe('0.02')
+  })
+
+  it('uses 4 fractional digits when the cost would render as 0.00', () => {
+    expect(formatCostUsd(0.0042)).toBe('0.0042')
+    expect(formatCostUsd(0.009999)).toBe('0.0100')
+  })
+
+  it('normalizes negative values to 0.00', () => {
+    expect(formatCostUsd(-0.42)).toBe('0.00')
+  })
+
+  it('formats zero as 0.00', () => {
+    expect(formatCostUsd(0)).toBe('0.00')
+  })
+})
 
 describe('runCatching', () => {
   it('wraps a successful call', () => {

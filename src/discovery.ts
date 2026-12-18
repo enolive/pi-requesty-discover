@@ -10,9 +10,9 @@ import {
   updateModelsJson,
 } from './models-json'
 import { checkModels, formatHealthSummary, writeHealthCheckLog } from './health-check'
-import { discoverModels } from './requesty-api'
+import { discoverModels, fetchApiUsage } from './requesty-api'
 import type { DiscoverySettings } from './settings'
-import { formatErrorMessage, runCatchingAsync } from './utils'
+import { formatCostUsd, formatErrorMessage, runCatchingAsync } from './utils'
 
 const DRY_RUN_ARG = '--dry-run'
 
@@ -43,6 +43,8 @@ export type DiscoveryEvaluation = {
   healthCheckSummary: string
   logNote: string
   data: ModelsJson
+  /** Actual Requesty spend delta of the health checks, when both usage snapshots succeeded. */
+  checkCost?: number
 }
 
 export function formatDiscoveryFailure(error: unknown): string {
@@ -76,15 +78,20 @@ export async function evaluateDiscovery(
   let passing: ChatModelConfig[] = []
   let logNote = ''
   let healthCheckSummary = ''
+  let checkCost: number | undefined
 
   if (settings.healthCheckMode !== 'off') {
     if (models.length > 0) {
       ui.setStatus(`Checking models 0/${models.length}...`)
+      const spendBefore = await runCatchingAsync(() => fetchApiUsage(provider))
       const healthResults = await checkModels(provider, models, settings.healthCheckMode === 'full', {
         onProgress: ({ completed, total }) => {
           ui.setStatus(`Checking models ${completed}/${total}...`)
         },
       })
+      const spendAfter = spendBefore.ok ? await runCatchingAsync(() => fetchApiUsage(provider)) : { ok: false as const }
+      checkCost =
+        spendBefore.ok && spendAfter.ok ? spendAfter.value.monthlySpend - spendBefore.value.monthlySpend : undefined
       const sortedResults = healthResults.toSorted((a, b) => a.modelId.localeCompare(b.modelId))
       failedCount = sortedResults.filter(r => r.status === 'error').length
       warningCount = sortedResults.filter(r => r.status === 'warning').length
@@ -122,6 +129,7 @@ export async function evaluateDiscovery(
     healthCheckSummary,
     logNote,
     data,
+    checkCost,
   }
 }
 
@@ -183,10 +191,16 @@ function buildDiscoverySummary(evaluation: DiscoveryEvaluation): string {
     `Discovered ${evaluation.modelCount} Requesty model(s).`,
     evaluation.healthCheckSummary.trimEnd(),
     formatModelsDiffSummary(evaluation.diff),
+    formatCheckCost(evaluation.checkCost),
     evaluation.logNote.trimEnd(),
   ]
     .filter(part => part.length > 0)
     .join('\n')
+}
+
+function formatCheckCost(cost: number | undefined): string {
+  if (cost === undefined) return ''
+  return `Discovery cost: $${formatCostUsd(cost)}.`
 }
 
 function buildConfirmPrompt(evaluation: DiscoveryEvaluation): { title: string; message: string } {

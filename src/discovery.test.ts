@@ -5,6 +5,7 @@ import * as HealthCheckModule from './health-check'
 import type { GetApiKey, ModelsDiff, ModelsJson } from './models-json'
 import * as ModelsJsonModule from './models-json'
 import * as RequestyApiModule from './requesty-api'
+import type { ApiKeyInfo } from './requesty-api'
 import { shuffleCompareFn } from '../test/helpers/shuffle'
 import { type Env } from './env'
 import {
@@ -31,6 +32,9 @@ type MockScenario = {
   discoverModelsError?: unknown
   diff?: ModelsDiff
   existingModelIds?: string[]
+  /** monthly_spend values returned by successive fetchApiUsage calls (before/after the checks). */
+  apiUsageSpend?: number[]
+  apiUsageError?: unknown
 }
 
 const MODELS_JSON_PATH = '/tmp/pi-requesty-home/.pi/agent/models.json'
@@ -302,7 +306,7 @@ describe('evaluateDiscovery', () => {
 
   it('includes the model diff even when health checks are off', async () => {
     const diff = { added: ['requesty/model-new'], removed: [] }
-    const { diffModels } = configureMockedDependencies({ healthCheckMode: 'off', diff })
+    const { diffModels, fetchApiUsage } = configureMockedDependencies({ healthCheckMode: 'off', diff })
     const ui = createUi()
 
     const evaluation = await evaluateDiscovery(
@@ -315,6 +319,27 @@ describe('evaluateDiscovery', () => {
 
     expect(diffModels).toHaveBeenCalled()
     expect(evaluation.diff).toEqual(diff)
+    // no health checks: no spend snapshots either
+    expect(fetchApiUsage).not.toHaveBeenCalled()
+  })
+
+  it('captures the discovery cost as the spend delta around the health checks', async () => {
+    const { fetchApiUsage } = configureMockedDependencies({ apiUsageSpend: [63.5, 63.5042] })
+    const ui = createUi()
+
+    const evaluation = await evaluateDiscovery('', createSettings(), createEnv(), ui, getApiKey)
+
+    expect(fetchApiUsage).toHaveBeenCalledTimes(2)
+    expect(evaluation.checkCost).toBeCloseTo(0.0042, 10)
+  })
+
+  it('leaves the discovery cost undefined when a spend snapshot fails', async () => {
+    configureMockedDependencies({ apiUsageError: new Error('usage api down') })
+    const ui = createUi()
+
+    const evaluation = await evaluateDiscovery('', createSettings(), createEnv(), ui, getApiKey)
+
+    expect(evaluation.checkCost).toBeUndefined()
   })
 
   it('propagates getRequestyConfig errors', async () => {
@@ -393,6 +418,24 @@ describe('finalizeDiscovery', () => {
       message: 'Updated models.json. New models are available in /model.',
       level: 'info',
     })
+  })
+
+  it('includes the discovery cost in the summary when known', async () => {
+    configureMockedDependencies()
+    const ui = createUi()
+
+    await finalizeDiscovery(createEvaluation({ checkCost: 0.0042 }), createSettings(), createEnv(), ui)
+
+    expect(ui.notifications[0]?.message).toContain('Discovery cost: $0.0042')
+  })
+
+  it('omits the discovery cost from the summary when unknown', async () => {
+    configureMockedDependencies()
+    const ui = createUi()
+
+    await finalizeDiscovery(createEvaluation({ checkCost: undefined }), createSettings(), createEnv(), ui)
+
+    expect(ui.notifications[0]?.message).not.toContain('Discovery cost:')
   })
 
   it('notifies a plain success when no refresh is given (print mode has no live registry)', async () => {
@@ -537,6 +580,10 @@ describe('finalizeDiscovery', () => {
   })
 })
 
+function createApiKeyInfo(overrides: Partial<ApiKeyInfo>): ApiKeyInfo {
+  return { name: 'Playground', monthlySpend: 0, monthlyLimit: 150, ...overrides }
+}
+
 function createEnv(overrides: Partial<Env> = {}): Env {
   return {
     models_json_path: MODELS_JSON_PATH,
@@ -674,6 +721,18 @@ function configureMockedDependencies(scenario: MockScenario = {}) {
   formatHealthSummary.mockReturnValue('Health check summary.\n')
   const writeHealthCheckLog = vi.mocked(HealthCheckModule.writeHealthCheckLog)
 
+  const fetchApiUsage = vi.mocked(RequestyApiModule.fetchApiUsage)
+  // reset first: unconsumed once-queues from earlier tests would shadow this scenario
+  fetchApiUsage.mockReset()
+  if (scenario.apiUsageError) {
+    fetchApiUsage.mockRejectedValue(scenario.apiUsageError)
+  } else {
+    const spend = scenario.apiUsageSpend ?? [10, 10]
+    for (const value of spend) {
+      fetchApiUsage.mockResolvedValueOnce(createApiKeyInfo({ monthlySpend: value }))
+    }
+  }
+
   return {
     getRequestyConfig,
     updateModelsJson,
@@ -683,6 +742,7 @@ function configureMockedDependencies(scenario: MockScenario = {}) {
     checkModels,
     formatHealthSummary,
     writeHealthCheckLog,
+    fetchApiUsage,
   }
 }
 
@@ -697,6 +757,7 @@ function createEvaluation(overrides: Partial<DiscoveryEvaluation> = {}): Discove
     healthCheckSummary: '',
     logNote: '',
     data: modelsJson,
+    checkCost: undefined,
     ...overrides,
   }
 }
